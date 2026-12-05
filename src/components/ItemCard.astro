@@ -17,6 +17,9 @@ interface Props {
 
 const { title, href, thumb, ...attrs } = Astro.props;
 
+// Titles are clamped to three lines (line-clamp-3): one still too long
+// after ingest (RAD-85) would otherwise fill a phone screen.
+
 // Conditional children often render nothing; skip the body wrapper then.
 const body = Astro.slots.has('default') ? (await Astro.slots.render('default')).trim() : '';
 ---
@@ -41,7 +44,7 @@ const body = Astro.slots.has('default') ? (await Astro.slots.render('default')).
           <slot name="before" />
           {
             title && (
-              <CardTitle>
+              <CardTitle className="line-clamp-3">
                 {href ? (
                   <a
                     class="text-foreground no-underline decoration-primary decoration-[3px] hover:underline"

@@ -100,4 +100,15 @@ export const SAVES = {
       status: 'archived',
     },
   }),
+  /** A title ingest couldn't shorten (no OpenAI key): the card clamps it to three lines (RAD-85). */
+  longTitle: save(8, {
+    note: 'Remember to make this when it gets cold.',
+    links: {
+      title:
+        'Sample Baker on Instagram: "My grandmother made this every winter, and every time I make it the whole house smells like her kitchen. It took me years to get it right, and I finally wrote it all down so you can make it too. Start with a whole chicken, two onions, three carrots and plenty of dill."',
+      source: 'Instagram',
+      canonical_url: 'https://example.com/long-caption',
+      status: 'archived',
+    },
+  }),
 } satisfies Record<string, SaveRow>;
