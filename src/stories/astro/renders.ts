@@ -45,6 +45,7 @@ export const RENDERS = {
   'save-card/blocked': saveCard(SAVES.blocked),
   'save-card/own-work': saveCard(SAVES.ownWork),
   'save-card/year-old': saveCard(SAVES.yearOld),
+  'save-card/long-title': saveCard(SAVES.longTitle),
   'save-card/list': saveCard(SAVES.withNote, SAVES.shared, SAVES.plain, SAVES.pending),
 
   'group-card/shared': { component: PoolCards, props: { which: 'shared', isOwner: false } },

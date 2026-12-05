@@ -3,9 +3,11 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { parseHTML } from 'linkedom';
 import { canonicalUrlFor } from './canonicalize';
 import { embedAndCategorize } from './categorize';
+import { shortTitleWithLlm } from './embeddings';
 import { BlockedUrlError, fetchPage } from './fetchPage';
 import { extractOpenGraph } from './openGraph';
 import { sourceForUrl } from './sources';
+import { cleanShortTitle, needsShortTitle } from './titles';
 
 const MAX_ATTEMPTS = 3;
 const MAX_TEXT_CHARS = 400_000;
@@ -186,14 +188,14 @@ async function processOneLink(
 
   const oembed = await fetchYouTubeOembed(trueCanonical);
 
-  const title = (
+  const pageTitle = (
     oembed?.title ||
     article?.title ||
     og.title ||
     docTitle ||
     titleFromUrl(trueCanonical)
   ).slice(0, 500);
-  const fullText = (article?.textContent ?? '').replace(/\n{3,}/g, '\n\n').trim().slice(0, MAX_TEXT_CHARS);
+  let fullText = (article?.textContent ?? '').replace(/\n{3,}/g, '\n\n').trim().slice(0, MAX_TEXT_CHARS);
   const lead = (article?.excerpt || og.description || fullText.slice(0, 400)).trim().slice(0, 1000);
   const snapshot = (article?.content ?? '').slice(0, MAX_SNAPSHOT_CHARS) || null;
 
@@ -202,12 +204,29 @@ async function processOneLink(
   let embedding: number[] | null = null;
   let categoryId: number | null = null;
   try {
-    const result = await embedAndCategorize(service, title, lead);
+    // The page's own title, even when a short one replaces it below: a long
+    // caption says more about the page than its summary.
+    const result = await embedAndCategorize(service, pageTitle, lead);
     embedding = result.embedding;
     categoryId = result.categoryId;
   } catch (err) {
     // Categorization is enrichment, not archival — never fail the job on it.
     console.warn(`categorization failed for ${trueCanonical}:`, err);
+  }
+
+  // A caption-length title gets a short one that says what the page is
+  // about (RAD-85). The page's own title stays in metadata.originalTitle,
+  // and goes at the top of the archived text when that doesn't have it, so
+  // keyword search, export and the reader view still have the caption.
+  let title = pageTitle;
+  if (needsShortTitle(pageTitle)) {
+    const short = cleanShortTitle(await shortTitleWithLlm(pageTitle, lead), pageTitle);
+    if (short) {
+      title = short;
+      if (!fullText.includes(pageTitle)) {
+        fullText = `${pageTitle}\n\n${fullText}`.trim().slice(0, MAX_TEXT_CHARS);
+      }
+    }
   }
 
   const { error: updateErr } = await service
@@ -219,6 +238,7 @@ async function processOneLink(
       full_text: fullText || null,
       html_snapshot: snapshot,
       metadata: {
+        originalTitle: title !== pageTitle ? pageTitle : null,
         byline: article?.byline ?? null,
         siteName: article?.siteName ?? og.siteName,
         excerpt: article?.excerpt ?? null,

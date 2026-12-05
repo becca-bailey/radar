@@ -24,7 +24,7 @@ if (!UUID_RE.test(id)) return notFound();
 // RLS: a save, and its link, are readable only by the person who saved it.
 const { data: save } = await supabase
   .from('saves')
-  .select('id, original_url, note, created_at, links(title, source, canonical_url, status, full_text, html_snapshot, archived_at)')
+  .select('id, original_url, note, created_at, links(title, source, canonical_url, status, full_text, html_snapshot, archived_at, original_title:metadata->>originalTitle)')
   .eq('id', id)
   .maybeSingle();
 if (!save) {
@@ -48,6 +48,11 @@ const link = (save as unknown as {
     full_text: string | null;
     html_snapshot: string | null;
     archived_at: string | null;
+    /**
+     * The page's own title, when ingest wrote a shorter one (RAD-85). Shown
+     * over a snapshot; plain archived text already starts with it.
+     */
+    original_title: string | null;
   } | null;
 }).links;
 
@@ -87,6 +92,7 @@ const timeZone = Astro.locals.timeZone;
   <article class="reader">
     <header>
       <h1 class="font-display mt-5 mb-2 break-words">{title}</h1>
+      {link?.original_title && link.html_snapshot && <p class="mt-0 mb-2 break-words whitespace-pre-line">{link.original_title}</p>}
       <p class="m-0 text-[0.9rem] text-muted-foreground">
         {link?.source ?? host}
         {' · '}{formatRecentDate(save.created_at, timeZone)}

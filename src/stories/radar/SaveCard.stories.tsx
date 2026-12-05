@@ -22,4 +22,5 @@ export const SiteBlocksArchiving = astroStory('save-card/blocked');
 export const MadeByYou = astroStory('save-card/own-work');
 /** "From a year ago" on the home page shows one of these. */
 export const YearOld = astroStory('save-card/year-old', { name: 'Year-old save' });
+export const LongTitle = astroStory('save-card/long-title', { name: 'Long title (clamped)' });
 export const List = astroStory('save-card/list');
