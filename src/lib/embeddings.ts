@@ -2,7 +2,8 @@
  * Embeddings + categorization fallback, both through OpenAI (one provider,
  * named on the privacy page; API data is not used for training per OpenAI's
  * API terms). Only the title + lead text of a public web page is ever sent —
- * never notes, never who saved it. Naming a group's suggested topics sends
+ * never notes, never who saved it. The same goes for writing a short title
+ * for a page whose own is too long. Naming a group's suggested topics sends
  * titles of links shared to that group, under the same rule.
  */
 
@@ -72,6 +73,56 @@ export async function classifyWithLlm(
   const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
   const answer = json.choices?.[0]?.message?.content?.trim().toLowerCase() ?? '';
   return categories.some((c) => c.slug === answer) ? answer : null;
+}
+
+/**
+ * A short title for a page whose own title is too long to read at a glance,
+ * usually a social post whose title is its whole caption (RAD-85). Says what
+ * the page is about rather than repeating its opening line. Sends the same
+ * title and lead text as categorization. Null on any failure.
+ */
+export async function shortTitleWithLlm(title: string, lead: string): Promise<string | null> {
+  const key = apiKey();
+  if (!key) return null;
+  try {
+    const res = await fetch(`${API_BASE}/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+      // Short: ingest runs a batch of jobs in one function call.
+      signal: AbortSignal.timeout(6_000),
+      body: JSON.stringify({
+        model: CLASSIFY_MODEL,
+        max_tokens: 40,
+        temperature: 0,
+        messages: [
+          {
+            role: 'system',
+            content:
+              'You write a short title for a saved web page whose own title is too long, often a social media ' +
+              'caption. The title must say what the page is about, so someone scanning a list knows at a glance ' +
+              '(a recipe for chicken soup becomes "Chicken soup recipe", not the story that opens the caption). ' +
+              'If the title names who posted it (for example "Name on Instagram: ..."), start with that name and ' +
+              'a colon. At most 10 words, sentence case, in the language of the page, no quotes, no emoji, ' +
+              'no full stop. Reply with the title only.',
+          },
+          {
+            role: 'user',
+            content: `Page title: ${title.slice(0, 2000)}\nLead: ${lead.slice(0, 500)}\n\nShort title:`,
+          },
+        ],
+      }),
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as {
+      choices?: Array<{ finish_reason?: string; message?: { content?: string } }>;
+    };
+    const choice = json.choices?.[0];
+    // Cut off mid-title (or refused): keep the page's own title instead.
+    if (choice?.finish_reason !== 'stop') return null;
+    return choice.message?.content ?? null;
+  } catch {
+    return null;
+  }
 }
 
 export interface TopicName {
