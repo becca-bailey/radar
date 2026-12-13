@@ -1,7 +1,10 @@
 ---
 import Layout from '../layouts/Layout.astro';
+import { readingLinksEnabled } from '../lib/readingLinks';
 
 const { user } = Astro.locals;
+// Only listed while Radar checks archives, so the page stays true either way.
+const checksArchives = readingLinksEnabled();
 ---
 
 <Layout title="Privacy — Radar" user={user}>
@@ -84,6 +87,16 @@ const { user } = Astro.locals;
       one-way hash of your email and network address for a day, to stop the sign-up form being
       used to flood inboxes.
     </li>
+    {checksArchives && (
+      <li>
+        <strong>The Internet Archive</strong> (the Wayback Machine) and <strong>archive.today</strong>:
+        when an article you saved looks paywalled, Radar sends its public URL to both to ask
+        whether they already have a copy, so it can link to one as another way to read it. It
+        asks again a few times over the following week if there wasn't one yet. Only the
+        article's URL is sent, never your notes, your name or who saved it. Radar doesn't ask
+        either of them to make a copy.
+      </li>
+    )}
   </ul>
   <p>
     When you read a save's archived text in Radar, its images load from the site they

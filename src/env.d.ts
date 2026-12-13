@@ -10,6 +10,8 @@ interface ImportMetaEnv {
   readonly CRON_SECRET?: string;
   readonly SAFE_BROWSING_API_KEY?: string;
   readonly ADMIN_EMAILS?: string;
+  /** "true" turns on other ways to read (RAD-89). */
+  readonly READING_LINKS?: string;
 }
 
 declare namespace App {
