@@ -3,6 +3,7 @@ import {
   archiveCheckFromMetadata,
   archiveTodayRequestUrl,
   checkArchives,
+  isArchivableUrl,
   mergeArchiveCheck,
   parseArchiveTodayResponse,
   parseWaybackCdx,
@@ -14,6 +15,22 @@ import {
 const NOW = new Date('2026-12-13T21:00:00Z');
 const ARTICLE = 'https://www.slowboring.com/p/the-case-for-yglesias-bashing';
 const QUERY_URL = 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
+
+describe('isArchivableUrl', () => {
+  it('allows plain article URLs', () => {
+    expect(isArchivableUrl(ARTICLE)).toBe(true);
+    expect(isArchivableUrl('http://example.com/a/b')).toBe(true);
+  });
+
+  it('never sends a URL that could carry a token', () => {
+    expect(isArchivableUrl('https://www.nytimes.com/2026/12/01/a.html?unlocked_article_code=1.abc')).toBe(false);
+    expect(isArchivableUrl('https://bucket.s3.amazonaws.com/f.pdf?X-Amz-Signature=abc')).toBe(false);
+    expect(isArchivableUrl('https://example.com/a?')).toBe(false);
+    expect(isArchivableUrl('https://user:pw@example.com/a')).toBe(false);
+    expect(isArchivableUrl('ftp://example.com/a')).toBe(false);
+    expect(isArchivableUrl('not a url')).toBe(false);
+  });
+});
 
 describe('waybackCdxRequestUrl', () => {
   it('asks for the newest capture that returned 200, with the URL encoded', () => {

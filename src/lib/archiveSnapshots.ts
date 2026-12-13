@@ -54,6 +54,28 @@ const ARCHIVE_TODAY_HOSTS = ['archive.today', 'archive.ph', 'archive.is', 'archi
 /** Days to wait after the 1st, 2nd and 3rd check before asking again. */
 const RECHECK_DAYS = [1, 3, 7];
 
+/**
+ * Whether an article URL may be sent to the archives at all. A query string
+ * or user info can carry a token (a signed link, a gift link, a session) that
+ * shouldn't go to a third party, so those URLs are never sent. Canonical
+ * article URLs rarely keep a query string: tracking params are stripped.
+ */
+export function isArchivableUrl(url: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  return (
+    (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+    !parsed.username &&
+    !parsed.password &&
+    !parsed.search &&
+    !url.includes('?')
+  );
+}
+
 /** The CDX query for the newest capture of `url` that returned 200. */
 export function waybackCdxRequestUrl(url: string): string {
   const params = new URLSearchParams({
