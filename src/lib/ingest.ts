@@ -1,10 +1,12 @@
 import { Readability } from '@mozilla/readability';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { parseHTML } from 'linkedom';
-import { canonicalUrlFor } from './canonicalize';
+import { aggregatorTarget, isAggregatorUrl } from './aggregators';
+import { canonicalUrlFor, normalizeUrl, unwrapAmpCacheUrl } from './canonicalize';
 import { embedAndCategorize } from './categorize';
 import { shortTitleWithLlm } from './embeddings';
 import { BlockedUrlError, fetchPage } from './fetchPage';
+import { decodeHtmlEntities } from './htmlEntities';
 import { extractOpenGraph } from './openGraph';
 import { sourceForUrl } from './sources';
 import { cleanShortTitle, needsShortTitle } from './titles';
@@ -99,10 +101,17 @@ async function processOneLink(
 ): Promise<'done' | 'merged'> {
   const { data: link, error } = await service
     .from('links')
-    .select('id, canonical_url')
+    .select('id, canonical_url, title')
     .eq('id', linkId)
     .single();
   if (error) throw new Error(`Link ${linkId} not found: ${error.message}`);
+
+  // An aggregator link (Apple News, RAD-88) becomes the publisher's article
+  // first, so the safety check, the fetch and dedupe all see the publisher.
+  if (isAggregatorUrl(link.canonical_url)) {
+    const resolved = await resolveAggregatorLink(service, link);
+    if (resolved === 'merged') return 'merged';
+  }
 
   // Safe Browsing check (PLAN.md §9), when a key is configured: held links
   // never surface in groups.
@@ -124,7 +133,7 @@ async function processOneLink(
       .from('links')
       .update({
         source: sourceForUrl(link.canonical_url),
-        title: titleFromUrl(link.canonical_url),
+        title: link.title || titleFromUrl(link.canonical_url),
         metadata: { fetchBlocked: 'challenge', fetchedFrom: page.finalUrl },
         status: 'failed',
       })
@@ -140,27 +149,7 @@ async function processOneLink(
   // exists there, merge this stub into it instead of archiving twice.
   const trueCanonical = canonicalUrlFor(page.finalUrl, page.html);
   if (trueCanonical !== link.canonical_url) {
-    const { data: existing } = await service
-      .from('links')
-      .select('id')
-      .eq('canonical_url', trueCanonical)
-      .neq('id', link.id)
-      .maybeSingle();
-    if (existing) {
-      const { error: mergeErr } = await service.rpc('merge_links', {
-        old_id: link.id,
-        new_id: existing.id,
-      });
-      if (mergeErr) throw new Error(`Merge failed: ${mergeErr.message}`);
-      return 'merged';
-    }
-    const { error: renameErr } = await service
-      .from('links')
-      .update({ canonical_url: trueCanonical })
-      .eq('id', link.id);
-    // A unique violation here means someone created the target mid-flight;
-    // retry on the next run will take the merge path.
-    if (renameErr) throw new Error(`Canonical update failed: ${renameErr.message}`);
+    if ((await moveLink(service, link.id, trueCanonical)) === 'merged') return 'merged';
   }
 
   // Non-HTML (PDFs, images): keep the link, note the type, no text archive.
@@ -193,6 +182,7 @@ async function processOneLink(
     article?.title ||
     og.title ||
     docTitle ||
+    link.title ||
     titleFromUrl(trueCanonical)
   ).slice(0, 500);
   let fullText = (article?.textContent ?? '').replace(/\n{3,}/g, '\n\n').trim().slice(0, MAX_TEXT_CHARS);
@@ -259,6 +249,81 @@ async function processOneLink(
     .eq('id', link.id);
   if (updateErr) throw new Error(updateErr.message);
   return 'done';
+}
+
+/**
+ * Point a Link at a new canonical URL. If another Link already has that URL,
+ * merge this one into it instead (its saves move over) and report 'merged'.
+ */
+async function moveLink(
+  service: SupabaseClient,
+  linkId: string,
+  canonicalUrl: string
+): Promise<'moved' | 'merged'> {
+  const { data: existing } = await service
+    .from('links')
+    .select('id')
+    .eq('canonical_url', canonicalUrl)
+    .neq('id', linkId)
+    .maybeSingle();
+  if (existing) {
+    const { error: mergeErr } = await service.rpc('merge_links', {
+      old_id: linkId,
+      new_id: existing.id,
+    });
+    if (mergeErr) throw new Error(`Merge failed: ${mergeErr.message}`);
+    return 'merged';
+  }
+  const { error: renameErr } = await service
+    .from('links')
+    .update({ canonical_url: canonicalUrl })
+    .eq('id', linkId);
+  // A unique violation here means someone created the target mid-flight;
+  // retry on the next run will take the merge path.
+  if (renameErr) throw new Error(`Canonical update failed: ${renameErr.message}`);
+  return 'moved';
+}
+
+/**
+ * Swap an aggregator link for the publisher's article it points at (RAD-88),
+ * updating `link` in place. The saves keep the aggregator URL as their
+ * original_url. When the aggregator's page names no publisher URL (an Apple
+ * News+ story with no web version), the link is left as it is.
+ */
+async function resolveAggregatorLink(
+  service: SupabaseClient,
+  link: { id: string; canonical_url: string; title: string | null }
+): Promise<'resolved' | 'unresolved' | 'merged'> {
+  const wrapper = await fetchPage(link.canonical_url);
+  const target = aggregatorTarget(wrapper.finalUrl, wrapper.html);
+  if (!target) return 'unresolved';
+
+  let canonicalUrl: string;
+  try {
+    canonicalUrl = normalizeUrl(unwrapAmpCacheUrl(target));
+  } catch {
+    return 'unresolved';
+  }
+  if ((await moveLink(service, link.id, canonicalUrl)) === 'merged') return 'merged';
+  link.canonical_url = canonicalUrl;
+
+  // The aggregator's page carries the article's title. Keep it as the title
+  // until the publisher's page gives a better one, so the save still reads
+  // well if the publisher blocks our fetch.
+  const title = link.title || titleTag(wrapper.html);
+  const { error: upErr } = await service
+    .from('links')
+    .update({ source: sourceForUrl(canonicalUrl), title })
+    .eq('id', link.id);
+  if (upErr) throw new Error(upErr.message);
+  link.title = title;
+  return 'resolved';
+}
+
+function titleTag(html: string | null): string | null {
+  const match = html?.match(/<title[^>]*>([^<]*)<\/title>/i);
+  const title = match ? decodeHtmlEntities(match[1]).trim() : '';
+  return title ? title.slice(0, 500) : null;
 }
 
 async function isUnsafeUrl(url: string): Promise<boolean> {
