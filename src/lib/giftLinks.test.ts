@@ -90,6 +90,10 @@ describe('gift links', () => {
     expect(normalizeUrl(url)).toBe('https://www.ft.com/content/6a77d81b-7376-4ccf-80a2-3336af04d04b');
   });
 
+  it("keeps FT's generic token param when there's no gift", () => {
+    expect(normalizeUrl('https://www.ft.com/tool?token=abc')).toBe('https://www.ft.com/tool?token=abc');
+  });
+
   it('matches subdomains', () => {
     expect(giftLinkPublisher('https://jp.wsj.com/articles/x-55de86d2?st=AbCdEf')).toBe('The Wall Street Journal');
   });
@@ -117,6 +121,11 @@ describe('withoutGiftParams', () => {
     expect(withoutGiftParams('https://www.wsj.com/a-1?mod=x&st=AbCdEf&reflink=share#top')).toBe(
       'https://www.wsj.com/a-1?mod=x#top'
     );
+  });
+
+  it("doesn't re-encode the params it keeps", () => {
+    expect(withoutGiftParams('https://www.wsj.com/a?q=a%20b&st=X&p=c%2Fd')).toBe('https://www.wsj.com/a?q=a%20b&p=c%2Fd');
+    expect(withoutGiftParams('https://www.theatlantic.com/a/1/?gift=X')).toBe('https://www.theatlantic.com/a/1/');
   });
 
   it('returns other URLs untouched', () => {

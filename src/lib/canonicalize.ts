@@ -10,7 +10,7 @@
  * → strip tracking and gift-link params → normalize host/port/slash.
  */
 
-import { isGiftParam } from './giftLinks';
+import { giftParamsToStrip } from './giftLinks';
 import { decodeHtmlEntities } from './htmlEntities';
 
 /** Query params that are tracking noise on any site. */
@@ -62,7 +62,7 @@ function hostMatches(host: string, suffix: string): boolean {
   return host === suffix || host.endsWith('.' + suffix);
 }
 
-function shouldStripParam(name: string, host: string): boolean {
+function shouldStripParam(name: string, host: string, giftParams: Set<string>): boolean {
   const lower = name.toLowerCase();
   if (STRIP_EXACT.has(lower)) return true;
   if (STRIP_PREFIXES.some((p) => lower.startsWith(p))) return true;
@@ -70,7 +70,7 @@ function shouldStripParam(name: string, host: string): boolean {
     if (hostMatches(host, suffix) && params.includes(name)) return true;
   }
   // A publisher gift link files under the article's plain URL (RAD-90).
-  if (isGiftParam(name, host)) return true;
+  if (giftParams.has(lower)) return true;
   return false;
 }
 
@@ -151,9 +151,10 @@ export function normalizeUrl(input: string): string {
     url.port = '';
   }
 
+  const giftParams = giftParamsToStrip(url);
   const kept: Array<[string, string]> = [];
   for (const [name, value] of url.searchParams) {
-    if (!shouldStripParam(name, url.hostname)) kept.push([name, value]);
+    if (!shouldStripParam(name, url.hostname, giftParams)) kept.push([name, value]);
   }
   kept.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   url.search = '';
