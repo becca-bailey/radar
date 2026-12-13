@@ -3,6 +3,7 @@ import { dayKey } from '../../lib/dates';
 
 interface ExportRow {
   original_url: string;
+  other_urls: string[];
   note: string | null;
   own_work: boolean;
   created_at: string;
@@ -32,7 +33,7 @@ export const GET: APIRoute = async ({ locals, url }) => {
   const { data, error } = await supabase
     .from('saves')
     .select(
-      'original_url, note, created_at, own_work, links(canonical_url, title, source, lead_text, full_text, status)'
+      'original_url, other_urls, note, created_at, own_work, links(canonical_url, title, source, lead_text, full_text, status)'
     )
     .order('created_at', { ascending: true });
   if (error) {
@@ -51,6 +52,7 @@ export const GET: APIRoute = async ({ locals, url }) => {
         saves: rows.map((r) => ({
           saved_at: r.created_at,
           original_url: r.original_url,
+          other_urls: r.other_urls ?? [],
           canonical_url: r.links?.canonical_url ?? null,
           title: r.links?.title ?? null,
           source: r.links?.source ?? null,
@@ -77,6 +79,8 @@ export const GET: APIRoute = async ({ locals, url }) => {
     parts.push(`\n---\n\n## ${title}\n`);
     parts.push(`- URL: ${r.links?.canonical_url ?? r.original_url}`);
     if (r.links?.source) parts.push(`- Source: ${r.links.source}`);
+    // Other URLs you shared for this article, kept when two saves merged.
+    if (r.other_urls?.length) parts.push(`- Also saved as: ${r.other_urls.join(', ')}`);
     parts.push(`- Saved: ${dayKey(r.created_at, locals.timeZone)}`);
     if (r.note) parts.push(`- Why: ${r.note}`);
     if (r.own_work) parts.push('- Made by me');
