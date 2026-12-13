@@ -12,6 +12,9 @@ export const LONG_TITLE_CHARS = 90;
 /** Short titles are capped at this, whatever the model sends back. */
 export const SHORT_TITLE_MAX_CHARS = 80;
 
+/** Archived text (links.full_text) is capped at this. */
+export const MAX_TEXT_CHARS = 400_000;
+
 export function needsShortTitle(title: string | null | undefined): boolean {
   return !!title && title.replace(/\s+/g, ' ').trim().length > LONG_TITLE_CHARS;
 }
@@ -42,4 +45,15 @@ export function cleanShortTitle(raw: string | null | undefined, original: string
     s = `${(lastSpace > 40 ? cut.slice(0, lastSpace) : cut).replace(/[\s,;:–—-]+$/, '')}…`;
   }
   return s.length < original.trim().length ? s : null;
+}
+
+/**
+ * Archived text with the page's own title at the top, unless it's already in
+ * there, so keyword search, export and the reader view keep the caption once
+ * a short title replaces it.
+ */
+export function withOriginalTitle(fullText: string | null | undefined, originalTitle: string): string {
+  const text = fullText ?? '';
+  if (text.includes(originalTitle)) return text;
+  return `${originalTitle}\n\n${text}`.trim().slice(0, MAX_TEXT_CHARS);
 }
