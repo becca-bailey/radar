@@ -19,10 +19,15 @@ const MAX_TEXT_CHARS = 400_000;
 const MAX_SNAPSHOT_CHARS = 800_000;
 /** Most links whose archive snapshots are checked per ingest run (RAD-89). */
 const ARCHIVE_CHECKS_PER_RUN = 2;
-/** No new archive check starts once a run has taken this long. Each takes up to 4s. */
+/**
+ * Time the archive sweep gets per run. It runs alongside the jobs, and each
+ * check gets only what's left, so it never stretches a run past this.
+ */
 const ARCHIVE_CHECK_BUDGET_MS = 8_000;
 /** How long a sweep holds a link it's checking, so overlapping runs skip it. */
 const ARCHIVE_CLAIM_MS = 10 * 60_000;
+/** Longest wait on either archive service for one check. */
+const ARCHIVE_CHECK_TIMEOUT_MS = 4_000;
 
 /**
  * The site sits behind bot protection that challenged our fetch. Permanent
@@ -48,8 +53,18 @@ export async function processIngestQueue(
   service: SupabaseClient,
   limit = 5
 ): Promise<IngestSummary> {
-  const startedAt = Date.now();
   const summary: IngestSummary = { processed: 0, succeeded: 0, failed: 0, requeued: 0, merged: 0, archivesChecked: 0 };
+
+  // Archive checks (RAD-89) are network waits on other services, so they run
+  // alongside the jobs instead of after them. Links the jobs below mark as
+  // due are checked on the next run.
+  const archiveSweep = readingLinksEnabled()
+    ? checkDueArchives(service, Date.now() + ARCHIVE_CHECK_BUDGET_MS).catch((err) => {
+        // Enrichment, like categorization: never fail the run on it.
+        console.warn('archive check failed:', err);
+        return 0;
+      })
+    : Promise.resolve(0);
 
   const { data: jobs, error } = await service
     .from('ingest_jobs')
@@ -58,7 +73,10 @@ export async function processIngestQueue(
     .lte('run_after', new Date().toISOString())
     .order('id')
     .limit(limit);
-  if (error) throw new Error(`Queue read failed: ${error.message}`);
+  if (error) {
+    await archiveSweep;
+    throw new Error(`Queue read failed: ${error.message}`);
+  }
 
   for (const job of jobs ?? []) {
     // Optimistic claim: only one runner wins the queued → running transition.
@@ -104,15 +122,7 @@ export async function processIngestQueue(
     }
   }
 
-  if (readingLinksEnabled()) {
-    try {
-      summary.archivesChecked = await checkDueArchives(service, startedAt + ARCHIVE_CHECK_BUDGET_MS);
-    } catch (err) {
-      // Enrichment, like categorization: never fail the run on it.
-      console.warn('archive check failed:', err);
-    }
-  }
-
+  summary.archivesChecked = await archiveSweep;
   return summary;
 }
 
@@ -122,7 +132,7 @@ async function processOneLink(
 ): Promise<'done' | 'merged'> {
   const { data: link, error } = await service
     .from('links')
-    .select('id, canonical_url, title, metadata')
+    .select('id, canonical_url, title')
     .eq('id', linkId)
     .single();
   if (error) throw new Error(`Link ${linkId} not found: ${error.message}`);
@@ -159,7 +169,8 @@ async function processOneLink(
     // Keep what we can tell from the URL so the save still reads well, and
     // note why, so the card can say so instead of offering a retry. The link
     // stays 'failed', never 'ready': it may be members-only.
-    const readingFields = readingLinkFields(link.canonical_url, paywallFromFetch(page.status, true), link.metadata);
+    const current = await currentMetadata(service, link.id);
+    const readingFields = readingLinkFields(link.canonical_url, paywallFromFetch(page.status, true), current);
     const { error: noteErr } = await service
       .from('links')
       .update({
@@ -175,11 +186,12 @@ async function processOneLink(
   if (page.status >= 400) {
     // Paywalled sites often refuse RadarBot outright (NYT, The Atlantic). The
     // fetch has failed, but archive snapshots can still be found and kept.
-    const readingFields = readingLinkFields(link.canonical_url, paywallFromFetch(page.status, false), link.metadata);
+    const current = await currentMetadata(service, link.id);
+    const readingFields = readingLinkFields(link.canonical_url, paywallFromFetch(page.status, false), current);
     if (Object.keys(readingFields).length > 0) {
       const { error: noteErr } = await service
         .from('links')
-        .update({ metadata: { ...asRecord(link.metadata), ...readingFields } })
+        .update({ metadata: { ...asRecord(current), ...readingFields } })
         .eq('id', link.id);
       if (noteErr) console.warn(`couldn't store archive check for ${link.canonical_url}:`, noteErr.message);
     }
@@ -200,7 +212,10 @@ async function processOneLink(
       .update({
         source: sourceForUrl(trueCanonical),
         title: titleFromUrl(trueCanonical),
-        metadata: { contentType: page.contentType },
+        metadata: {
+          contentType: page.contentType,
+          ...readingLinkFields(trueCanonical, null, await currentMetadata(service, link.id)),
+        },
         status: 'ready',
         archived_at: new Date().toISOString(),
       })
@@ -279,7 +294,8 @@ async function processOneLink(
         ogType: og.type,
         price: og.price,
         currency: og.currency,
-        ...readingLinkFields(trueCanonical, paywallFromHtml(page.html), link.metadata),
+        // Read just before writing, so a check the sweep finished meanwhile isn't undone.
+        ...readingLinkFields(trueCanonical, paywallFromHtml(page.html), await currentMetadata(service, link.id)),
       },
       // The shell page has no og:type, so oEmbed presence is the video signal.
       kind: oembed && og.kind === 'article' ? 'video' : og.kind,
@@ -330,7 +346,8 @@ async function checkDueArchives(service: SupabaseClient, deadline: number): Prom
 
   let checked = 0;
   for (const row of due ?? []) {
-    if (Date.now() >= deadline) break;
+    // Not worth sending a URL out with too little time to hear back.
+    if (deadline - Date.now() < 1_000) break;
     const previous = archiveCheckFromMetadata(row.metadata);
     if (!previous?.recheckAfter) continue;
     // Claim it, so an overlapping run doesn't send the same URL out again.
@@ -338,7 +355,10 @@ async function checkDueArchives(service: SupabaseClient, deadline: number): Prom
     if (!(await writeArchiveCheck(service, row.id, previous.recheckAfter, { ...previous, recheckAfter: claim }))) {
       continue;
     }
-    const archives = await checkArchives(row.canonical_url, { previous });
+    const archives = await checkArchives(row.canonical_url, {
+      previous,
+      timeoutMs: Math.min(ARCHIVE_CHECK_TIMEOUT_MS, Math.max(deadline - Date.now(), 1)),
+    });
     await writeArchiveCheck(service, row.id, claim, archives);
     checked++;
   }
@@ -372,6 +392,17 @@ async function writeArchiveCheck(
     .select('id');
   if (error) throw new Error(error.message);
   return (updated?.length ?? 0) > 0;
+}
+
+/**
+ * A link's metadata as it is now, for writes that keep archive checks
+ * (RAD-89). Null when the feature is off: nothing to keep then.
+ */
+async function currentMetadata(service: SupabaseClient, linkId: string): Promise<unknown> {
+  if (!readingLinksEnabled()) return null;
+  const { data, error } = await service.from('links').select('metadata').eq('id', linkId).maybeSingle();
+  if (error) throw new Error(error.message);
+  return data?.metadata ?? null;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
