@@ -9,10 +9,9 @@ import { BlockedUrlError, fetchPage, type FetchedPage } from './fetchPage';
 import { decodeHtmlEntities } from './htmlEntities';
 import { extractOpenGraph } from './openGraph';
 import { sourceForUrl } from './sources';
-import { cleanShortTitle, needsShortTitle } from './titles';
+import { MAX_TEXT_CHARS, cleanShortTitle, needsShortTitle, withOriginalTitle } from './titles';
 
 const MAX_ATTEMPTS = 3;
-const MAX_TEXT_CHARS = 400_000;
 const MAX_SNAPSHOT_CHARS = 800_000;
 
 /**
@@ -222,9 +221,7 @@ async function processOneLink(
     const short = cleanShortTitle(await shortTitleWithLlm(pageTitle, lead), pageTitle);
     if (short) {
       title = short;
-      if (!fullText.includes(pageTitle)) {
-        fullText = `${pageTitle}\n\n${fullText}`.trim().slice(0, MAX_TEXT_CHARS);
-      }
+      fullText = withOriginalTitle(fullText, pageTitle);
     }
   }
 
