@@ -23,6 +23,7 @@ import { registerHooks } from 'node:module';
 // from import.meta.env (which Astro fills from the environment on the
 // server). Under plain Node, resolve './x' to './x.ts' and read src/'s
 // import.meta.env from process.env.
+const appSrc = new URL('../src/', import.meta.url).href;
 registerHooks({
   resolve(specifier, context, next) {
     try {
@@ -36,7 +37,7 @@ registerHooks({
   },
   load(url, context, next) {
     const result = next(url, context);
-    if (url.includes('/src/') && result.source) {
+    if (url.startsWith(appSrc) && result.source) {
       return { ...result, source: String(result.source).replaceAll('import.meta.env', 'process.env') };
     }
     return result;
@@ -81,7 +82,7 @@ const counts = await backfillShortTitles({
 });
 
 console.log(
-  `\n${dryRun ? 'Would update' : 'Updated'} ${counts.updated}, skipped ${counts.skipped} (no usable title)` +
+  `\n${dryRun ? 'Would update' : 'Updated'} ${counts.updated}, skipped ${counts.skipped} (no usable title, or the call failed: a re-run asks again)` +
     `, ${counts.changed} changed while running, ${counts.failed} failed.`
 );
 if (counts.failed) process.exit(1);
