@@ -2,18 +2,32 @@ import { Readability } from '@mozilla/readability';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { parseHTML } from 'linkedom';
 import { aggregatorTarget, isAggregatorUrl } from './aggregators';
+import { archiveCheckFromMetadata, checkArchives, isArchivableUrl, pendingArchiveCheck, type ArchiveCheck } from './archiveSnapshots';
 import { canonicalUrlFor, normalizeUrl, unwrapAmpCacheUrl } from './canonicalize';
 import { embedAndCategorize } from './categorize';
 import { shortTitleWithLlm } from './embeddings';
 import { BlockedUrlError, fetchPage, type FetchedPage } from './fetchPage';
 import { decodeHtmlEntities } from './htmlEntities';
 import { extractOpenGraph } from './openGraph';
+import { paywallFromFetch, paywallFromHtml, type PaywallSignal } from './paywall';
+import { readingLinksEnabled } from './readingLinks';
 import { sourceForUrl } from './sources';
 import { cleanShortTitle, needsShortTitle } from './titles';
 
 const MAX_ATTEMPTS = 3;
 const MAX_TEXT_CHARS = 400_000;
 const MAX_SNAPSHOT_CHARS = 800_000;
+/** Most links whose archive snapshots are checked per ingest run (RAD-89). */
+const ARCHIVE_CHECKS_PER_RUN = 2;
+/**
+ * Time the archive sweep gets per run. It runs alongside the jobs, and each
+ * check gets only what's left, so it never stretches a run past this.
+ */
+const ARCHIVE_CHECK_BUDGET_MS = 8_000;
+/** How long a sweep holds a link it's checking, so overlapping runs skip it. */
+const ARCHIVE_CLAIM_MS = 10 * 60_000;
+/** Longest wait on either archive service for one check. */
+const ARCHIVE_CHECK_TIMEOUT_MS = 4_000;
 
 /**
  * The site sits behind bot protection that challenged our fetch. Permanent
@@ -27,6 +41,8 @@ export interface IngestSummary {
   failed: number;
   requeued: number;
   merged: number;
+  /** Links whose archive snapshots were checked (RAD-89). */
+  archivesChecked: number;
 }
 
 /**
@@ -37,7 +53,18 @@ export async function processIngestQueue(
   service: SupabaseClient,
   limit = 5
 ): Promise<IngestSummary> {
-  const summary: IngestSummary = { processed: 0, succeeded: 0, failed: 0, requeued: 0, merged: 0 };
+  const summary: IngestSummary = { processed: 0, succeeded: 0, failed: 0, requeued: 0, merged: 0, archivesChecked: 0 };
+
+  // Archive checks (RAD-89) are network waits on other services, so they run
+  // alongside the jobs instead of after them. Links the jobs below mark as
+  // due are checked on the next run.
+  const archiveSweep = readingLinksEnabled()
+    ? checkDueArchives(service, Date.now() + ARCHIVE_CHECK_BUDGET_MS).catch((err) => {
+        // Enrichment, like categorization: never fail the run on it.
+        console.warn('archive check failed:', err);
+        return 0;
+      })
+    : Promise.resolve(0);
 
   const { data: jobs, error } = await service
     .from('ingest_jobs')
@@ -46,7 +73,10 @@ export async function processIngestQueue(
     .lte('run_after', new Date().toISOString())
     .order('id')
     .limit(limit);
-  if (error) throw new Error(`Queue read failed: ${error.message}`);
+  if (error) {
+    await archiveSweep;
+    throw new Error(`Queue read failed: ${error.message}`);
+  }
 
   for (const job of jobs ?? []) {
     // Optimistic claim: only one runner wins the queued → running transition.
@@ -92,6 +122,7 @@ export async function processIngestQueue(
     }
   }
 
+  summary.archivesChecked = await archiveSweep;
   return summary;
 }
 
@@ -138,19 +169,28 @@ async function processOneLink(
     // Keep what we can tell from the URL so the save still reads well, and
     // note why, so the card can say so instead of offering a retry. The link
     // stays 'failed', never 'ready': it may be members-only.
-    const { error: noteErr } = await service
-      .from('links')
-      .update({
-        source: sourceForUrl(link.canonical_url),
-        title: link.title || titleFromUrl(link.canonical_url),
-        metadata: { fetchBlocked: 'challenge', fetchedFrom: page.finalUrl },
-        status: 'failed',
-      })
-      .eq('id', link.id);
-    if (noteErr) throw new Error(noteErr.message);
+    await updateLink(service, link.id, (current) => ({
+      source: sourceForUrl(link.canonical_url),
+      title: link.title || titleFromUrl(link.canonical_url),
+      metadata: {
+        fetchBlocked: 'challenge',
+        fetchedFrom: page.finalUrl,
+        ...readingLinkFields(link.canonical_url, paywallFromFetch(page.status, true), current),
+      },
+      status: 'failed',
+    }));
     throw new FetchChallengedError(`Fetch was challenged by bot protection (${page.status})`);
   }
   if (page.status >= 400) {
+    // Paywalled sites often refuse RadarBot outright (NYT, The Atlantic). The
+    // fetch has failed, but archive snapshots can still be found and kept.
+    const paywall = paywallFromFetch(page.status, false);
+    if (paywall) {
+      await updateLink(service, link.id, (current) => {
+        const readingFields = readingLinkFields(link.canonical_url, paywall, current);
+        return Object.keys(readingFields).length > 0 ? { metadata: { ...current, ...readingFields } } : null;
+      }).catch((err) => console.warn(`couldn't mark ${link.canonical_url} for an archive check:`, err));
+    }
     throw new Error(`Fetch returned ${page.status}`);
   }
 
@@ -163,17 +203,13 @@ async function processOneLink(
 
   // Non-HTML (PDFs, images): keep the link, note the type, no text archive.
   if (!page.html) {
-    const { error: upErr } = await service
-      .from('links')
-      .update({
-        source: sourceForUrl(trueCanonical),
-        title: titleFromUrl(trueCanonical),
-        metadata: { contentType: page.contentType },
-        status: 'ready',
-        archived_at: new Date().toISOString(),
-      })
-      .eq('id', link.id);
-    if (upErr) throw new Error(upErr.message);
+    await updateLink(service, link.id, (current) => ({
+      source: sourceForUrl(trueCanonical),
+      title: titleFromUrl(trueCanonical),
+      metadata: { contentType: page.contentType, ...readingLinkFields(trueCanonical, null, current) },
+      status: 'ready',
+      archived_at: new Date().toISOString(),
+    }));
     return 'done';
   }
 
@@ -228,36 +264,155 @@ async function processOneLink(
     }
   }
 
-  const { error: updateErr } = await service
-    .from('links')
-    .update({
-      title,
-      source,
-      lead_text: lead || null,
-      full_text: fullText || null,
-      html_snapshot: snapshot,
-      metadata: {
-        originalTitle: title !== pageTitle ? pageTitle : null,
-        byline: article?.byline ?? null,
-        siteName: article?.siteName ?? og.siteName,
-        excerpt: article?.excerpt ?? null,
-        contentType: page.contentType,
-        fetchedFrom: page.finalUrl,
-        image: og.image ?? oembed?.thumbnailUrl ?? null,
-        ogType: og.type,
-        price: og.price,
-        currency: og.currency,
-      },
-      // The shell page has no og:type, so oEmbed presence is the video signal.
-      kind: oembed && og.kind === 'article' ? 'video' : og.kind,
-      embedding,
-      category_id: categoryId,
-      status: 'ready',
-      archived_at: new Date().toISOString(),
-    })
-    .eq('id', link.id);
-  if (updateErr) throw new Error(updateErr.message);
+  await updateLink(service, link.id, (current) => ({
+    title,
+    source,
+    lead_text: lead || null,
+    full_text: fullText || null,
+    html_snapshot: snapshot,
+    metadata: {
+      originalTitle: title !== pageTitle ? pageTitle : null,
+      byline: article?.byline ?? null,
+      siteName: article?.siteName ?? og.siteName,
+      excerpt: article?.excerpt ?? null,
+      contentType: page.contentType,
+      fetchedFrom: page.finalUrl,
+      image: og.image ?? oembed?.thumbnailUrl ?? null,
+      ogType: og.type,
+      price: og.price,
+      currency: og.currency,
+      ...readingLinkFields(trueCanonical, paywallFromHtml(page.html), current),
+    },
+    // The shell page has no og:type, so oEmbed presence is the video signal.
+    kind: oembed && og.kind === 'article' ? 'video' : og.kind,
+    embedding,
+    category_id: categoryId,
+    status: 'ready',
+    archived_at: new Date().toISOString(),
+  }));
   return 'done';
+}
+
+/**
+ * The metadata fields for other ways to read (RAD-89): `paywall`, and
+ * `archives`, which marks a likely paywall as due for an archive check.
+ * Nothing is asked here: checkDueArchives does that alongside the jobs, so
+ * a slow archive can't hold up ingest. Empty when the feature is off, or the
+ * article doesn't look paywalled or its URL could carry a secret (see
+ * isArchivableUrl), so its URL isn't sent anywhere.
+ */
+function readingLinkFields(url: string, paywall: PaywallSignal | null, metadata: unknown): Record<string, unknown> {
+  if (!readingLinksEnabled()) return {};
+  const previous = archiveCheckFromMetadata(metadata);
+  if (!paywall) {
+    // A retry that got the page keeps what an earlier refused attempt found.
+    return previous?.url === url ? { paywall: asRecord(metadata).paywall ?? null, archives: previous } : {};
+  }
+  if (previous?.url === url) return { paywall, archives: previous };
+  return isArchivableUrl(url) ? { paywall, archives: pendingArchiveCheck(url) } : { paywall };
+}
+
+/**
+ * Ask the archives about links that are due: new likely paywalls, and ones
+ * with no snapshot yet whose `recheckAfter` has come (it backs off and ends
+ * after a few tries). Stops starting checks at `deadline`. Returns how many
+ * links were checked.
+ */
+async function checkDueArchives(service: SupabaseClient, deadline: number): Promise<number> {
+  if (Date.now() >= deadline) return 0;
+  const { data: due, error } = await service
+    .from('links')
+    .select('id, canonical_url, metadata')
+    .lte('metadata->archives->>recheckAfter', new Date().toISOString())
+    .neq('status', 'held')
+    .order('first_seen_at', { ascending: false })
+    .limit(ARCHIVE_CHECKS_PER_RUN);
+  if (error) throw new Error(`Archive check read failed: ${error.message}`);
+
+  let checked = 0;
+  for (const row of due ?? []) {
+    // Not worth sending a URL out with too little time to hear back.
+    if (deadline - Date.now() < 1_000) break;
+    const previous = archiveCheckFromMetadata(row.metadata);
+    if (!previous?.recheckAfter) continue;
+    if (previous.url !== row.canonical_url) {
+      // The link moved after it was judged paywalled. Its new URL wasn't
+      // judged, so it isn't sent anywhere; this check ends here.
+      await writeArchiveCheck(service, row.id, previous.recheckAfter, { ...previous, recheckAfter: null });
+      continue;
+    }
+    // Claim it, so an overlapping run doesn't send the same URL out again.
+    const claim = new Date(Date.now() + ARCHIVE_CLAIM_MS).toISOString();
+    if (!(await writeArchiveCheck(service, row.id, previous.recheckAfter, { ...previous, recheckAfter: claim }))) {
+      continue;
+    }
+    const archives = await checkArchives(row.canonical_url, {
+      previous,
+      timeoutMs: Math.min(ARCHIVE_CHECK_TIMEOUT_MS, Math.max(deadline - Date.now(), 1)),
+    });
+    await writeArchiveCheck(service, row.id, claim, archives);
+    checked++;
+  }
+  return checked;
+}
+
+/**
+ * Replace `metadata.archives` on a link, only if its `recheckAfter` is still
+ * `expected`. Returns whether the link was updated.
+ */
+async function writeArchiveCheck(
+  service: SupabaseClient,
+  linkId: string,
+  expected: string,
+  archives: ArchiveCheck
+): Promise<boolean> {
+  return updateLink(service, linkId, (current) =>
+    archiveCheckFromMetadata(current)?.recheckAfter === expected ? { metadata: { ...current, archives } } : null
+  );
+}
+
+/**
+ * Update a link with values built from its current metadata. With other ways
+ * to read on, ingest and the archive sweep both rewrite `metadata`, so the
+ * write only lands if `metadata` hasn't changed since it was read, and is
+ * rebuilt and tried again if it has. `build` returns null to write nothing.
+ * Returns whether the link was updated.
+ */
+async function updateLink(
+  service: SupabaseClient,
+  linkId: string,
+  build: (current: Record<string, unknown>) => Record<string, unknown> | null
+): Promise<boolean> {
+  if (!readingLinksEnabled()) {
+    // Nobody else writes metadata then: a plain update, as before RAD-89.
+    const values = build({});
+    if (!values) return false;
+    const { error } = await service.from('links').update(values).eq('id', linkId);
+    if (error) throw new Error(error.message);
+    return true;
+  }
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const { data: row, error: readErr } = await service.from('links').select('metadata').eq('id', linkId).maybeSingle();
+    if (readErr) throw new Error(readErr.message);
+    if (!row) return false;
+    const values = build(asRecord(row.metadata));
+    if (!values) return false;
+    const { data: updated, error } = await service
+      .from('links')
+      .update(values)
+      .eq('id', linkId)
+      .eq('metadata', JSON.stringify(row.metadata))
+      .select('id');
+    if (error) throw new Error(error.message);
+    if (updated?.length) return true;
+  }
+  throw new Error(`Link ${linkId} metadata kept changing; try again later`);
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
 }
 
 /**
