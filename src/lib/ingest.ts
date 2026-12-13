@@ -5,7 +5,7 @@ import { aggregatorTarget, isAggregatorUrl } from './aggregators';
 import { canonicalUrlFor, normalizeUrl, unwrapAmpCacheUrl } from './canonicalize';
 import { embedAndCategorize } from './categorize';
 import { shortTitleWithLlm } from './embeddings';
-import { BlockedUrlError, fetchPage } from './fetchPage';
+import { BlockedUrlError, fetchPage, type FetchedPage } from './fetchPage';
 import { decodeHtmlEntities } from './htmlEntities';
 import { extractOpenGraph } from './openGraph';
 import { sourceForUrl } from './sources';
@@ -108,9 +108,18 @@ async function processOneLink(
 
   // An aggregator link (Apple News, RAD-88) becomes the publisher's article
   // first, so the safety check, the fetch and dedupe all see the publisher.
+  let prefetched: FetchedPage | null = null;
   if (isAggregatorUrl(link.canonical_url)) {
     const resolved = await resolveAggregatorLink(service, link);
-    if (resolved === 'merged') return 'merged';
+    if (resolved.outcome === 'merged') return 'merged';
+    if (resolved.outcome === 'blocked') {
+      // createSave only saw the aggregator's host: hold it like an unsafe link.
+      const { error: holdErr } = await service.from('links').update({ status: 'held' }).eq('id', link.id);
+      if (holdErr) throw new Error(holdErr.message);
+      return 'done';
+    }
+    // Nothing to resolve: reuse the aggregator page instead of fetching it again.
+    if (resolved.outcome === 'unresolved') prefetched = resolved.page;
   }
 
   // Safe Browsing check (PLAN.md §9), when a key is configured: held links
@@ -124,7 +133,7 @@ async function processOneLink(
     return 'done';
   }
 
-  const page = await fetchPage(link.canonical_url);
+  const page = prefetched ?? (await fetchPage(link.canonical_url));
   if (page.challenged) {
     // Keep what we can tell from the URL so the save still reads well, and
     // note why, so the card can say so instead of offering a retry. The link
@@ -293,18 +302,26 @@ async function moveLink(
 async function resolveAggregatorLink(
   service: SupabaseClient,
   link: { id: string; canonical_url: string; title: string | null }
-): Promise<'resolved' | 'unresolved' | 'merged'> {
+): Promise<{ outcome: 'resolved' | 'merged' | 'blocked' } | { outcome: 'unresolved'; page: FetchedPage }> {
   const wrapper = await fetchPage(link.canonical_url);
   const target = aggregatorTarget(wrapper.finalUrl, wrapper.html);
-  if (!target) return 'unresolved';
+  if (!target) return { outcome: 'unresolved', page: wrapper };
 
   let canonicalUrl: string;
   try {
     canonicalUrl = normalizeUrl(unwrapAmpCacheUrl(target));
   } catch {
-    return 'unresolved';
+    return { outcome: 'unresolved', page: wrapper };
   }
-  if ((await moveLink(service, link.id, canonicalUrl)) === 'merged') return 'merged';
+
+  const { data: blocked } = await service
+    .from('blocked_hosts')
+    .select('host')
+    .eq('host', new URL(canonicalUrl).hostname)
+    .maybeSingle();
+  if (blocked) return { outcome: 'blocked' };
+
+  if ((await moveLink(service, link.id, canonicalUrl)) === 'merged') return { outcome: 'merged' };
   link.canonical_url = canonicalUrl;
 
   // The aggregator's page carries the article's title. Keep it as the title
@@ -317,7 +334,7 @@ async function resolveAggregatorLink(
     .eq('id', link.id);
   if (upErr) throw new Error(upErr.message);
   link.title = title;
-  return 'resolved';
+  return { outcome: 'resolved' };
 }
 
 function titleTag(html: string | null): string | null {
