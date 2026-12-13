@@ -6,6 +6,7 @@ import {
   mergeArchiveCheck,
   parseArchiveTodayResponse,
   parseWaybackCdx,
+  pendingArchiveCheck,
   waybackCdxRequestUrl,
   type ArchiveCheck,
 } from './archiveSnapshots';
@@ -21,6 +22,7 @@ describe('waybackCdxRequestUrl', () => {
     expect(url.searchParams.get('url')).toBe(QUERY_URL);
     expect(url.searchParams.get('filter')).toBe('statuscode:200');
     expect(url.searchParams.get('limit')).toBe('-1');
+    expect(url.searchParams.get('fastLatest')).toBe('true');
     expect(waybackCdxRequestUrl(QUERY_URL)).toContain('url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DdQw4w9WgXcQ');
   });
 });
@@ -148,24 +150,60 @@ describe('checkArchives', () => {
   });
 });
 
+describe('pendingArchiveCheck', () => {
+  it('is due now and knows nothing yet', () => {
+    expect(pendingArchiveCheck(ARTICLE, NOW)).toEqual({
+      url: ARTICLE,
+      checkedAt: null,
+      checks: 0,
+      recheckAfter: NOW.toISOString(),
+      wayback: { state: 'unknown' },
+      archiveToday: { state: 'unknown' },
+    });
+  });
+});
+
+describe('checkArchives with a previous check', () => {
+  const answers = fakeFetch({
+    wayback: () => new Response(null, { status: 503 }),
+    archiveToday: () => new Response(null, { status: 404 }),
+  });
+  const snapshot = { state: 'found' as const, url: `https://web.archive.org/web/20261212020311/${ARTICLE}`, capturedAt: '2026-12-12T02:03:11.000Z' };
+  const previous = mergeArchiveCheck(null, { url: ARTICLE, wayback: snapshot, archiveToday: { state: 'none' } }, NOW);
+
+  it('builds on it for the same URL', async () => {
+    const check = await checkArchives(ARTICLE, { now: NOW, fetchImpl: answers, previous });
+    expect(check.wayback).toEqual(snapshot);
+    expect(check.checks).toBe(2);
+  });
+
+  it('starts over when the link’s URL changed', async () => {
+    const other = 'https://www.slowboring.com/p/another-post';
+    const check = await checkArchives(other, { now: NOW, fetchImpl: answers, previous });
+    expect(check.url).toBe(other);
+    expect(check.wayback).toEqual({ state: 'unknown' });
+    expect(check.checks).toBe(1);
+  });
+});
+
 describe('mergeArchiveCheck', () => {
   const found = { state: 'found' as const, url: `https://archive.today/20261212153412/${ARTICLE}`, capturedAt: '2026-12-12T15:34:12.000Z' };
 
   it('keeps a snapshot found before when the service doesn’t answer', () => {
-    const previous = mergeArchiveCheck(null, { wayback: { state: 'none' }, archiveToday: found }, NOW);
-    const next = mergeArchiveCheck(previous, { wayback: { state: 'none' }, archiveToday: { state: 'unknown' } }, NOW);
+    const previous = mergeArchiveCheck(null, { url: ARTICLE, wayback: { state: 'none' }, archiveToday: found }, NOW);
+    const next = mergeArchiveCheck(previous, { url: ARTICLE, wayback: { state: 'none' }, archiveToday: { state: 'unknown' } }, NOW);
     expect(next.archiveToday).toEqual(found);
     expect(next.checks).toBe(2);
   });
 
   it('stops rechecking when both are found, or after four checks', () => {
     const wayback = { ...found, url: `https://web.archive.org/web/20261212020311/${ARTICLE}` };
-    expect(mergeArchiveCheck(null, { wayback, archiveToday: found }, NOW).recheckAfter).toBeNull();
+    expect(mergeArchiveCheck(null, { url: ARTICLE, wayback, archiveToday: found }, NOW).recheckAfter).toBeNull();
 
     let check: ArchiveCheck | null = null;
     const after: (string | null)[] = [];
     for (let i = 0; i < 4; i++) {
-      check = mergeArchiveCheck(check, { wayback: { state: 'none' }, archiveToday: { state: 'unknown' } }, NOW);
+      check = mergeArchiveCheck(check, { url: ARTICLE, wayback: { state: 'none' }, archiveToday: { state: 'unknown' } }, NOW);
       after.push(check.recheckAfter);
     }
     expect(after).toEqual([
@@ -179,8 +217,10 @@ describe('mergeArchiveCheck', () => {
 
 describe('archiveCheckFromMetadata', () => {
   it('round-trips a stored check', () => {
-    const check = mergeArchiveCheck(null, { wayback: { state: 'none' }, archiveToday: { state: 'unknown' } }, NOW);
+    const check = mergeArchiveCheck(null, { url: ARTICLE, wayback: { state: 'none' }, archiveToday: { state: 'unknown' } }, NOW);
     expect(archiveCheckFromMetadata(JSON.parse(JSON.stringify({ image: null, archives: check })))).toEqual(check);
+    const pending = pendingArchiveCheck(ARTICLE, NOW);
+    expect(archiveCheckFromMetadata({ archives: pending })).toEqual(pending);
   });
 
   it('ignores missing or malformed data', () => {
@@ -189,6 +229,7 @@ describe('archiveCheckFromMetadata', () => {
     expect(archiveCheckFromMetadata({ archives: { checkedAt: 1 } })).toBeNull();
     const check = archiveCheckFromMetadata({
       archives: {
+        url: ARTICLE,
         checkedAt: NOW.toISOString(),
         checks: 1,
         recheckAfter: null,

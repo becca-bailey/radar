@@ -38,14 +38,14 @@ describe('readingLinks', () => {
   });
 
   it('lists archive snapshots only when one was found', () => {
-    const metadata = { archives: mergeArchiveCheck(null, { wayback, archiveToday }, NOW) };
+    const metadata = { archives: mergeArchiveCheck(null, { url: ARS, wayback, archiveToday }, NOW) };
     expect(readingLinks({ canonical_url: ARS, metadata }, [])).toEqual([
       { kind: 'original', label: 'Original', url: ARS },
       { kind: 'archive-today', label: 'archive.today', url: archiveToday.url, capturedAt: archiveToday.capturedAt },
       { kind: 'wayback', label: 'Wayback Machine', url: wayback.url, capturedAt: wayback.capturedAt },
     ]);
 
-    const nothing = { archives: mergeArchiveCheck(null, { wayback: { state: 'none' }, archiveToday: { state: 'unknown' } }, NOW) };
+    const nothing = { archives: mergeArchiveCheck(null, { url: ARS, wayback: { state: 'none' }, archiveToday: { state: 'unknown' } }, NOW) };
     expect(readingLinks({ canonical_url: ARS, metadata: nothing }, [])).toHaveLength(1);
   });
 

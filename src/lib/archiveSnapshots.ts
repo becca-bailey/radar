@@ -3,10 +3,11 @@
  * Machine or archive.today already hold a readable copy? Radar only links to
  * snapshots that exist. It never asks either service to make one (RAD-92).
  *
- * Checked during ingest for likely paywalls only (see paywall.ts), so only
- * those article URLs go to the Internet Archive and archive.today. Every
- * check is best effort: a timeout, a bot challenge or an odd answer means
- * "unknown", never an error, and ingest carries on.
+ * Only likely paywalls are checked (see paywall.ts), so only those article
+ * URLs go to the Internet Archive and archive.today. Ingest marks them as
+ * due (pendingArchiveCheck) and a sweep after each ingest run asks, so a
+ * slow archive never holds up an ingest job. Every check is best effort: a
+ * timeout, a bot challenge or an odd answer means "unknown", never an error.
  *
  * Verified by hand on 2026-12-13 against The Atlantic, The Verge and a
  * Substack paid post:
@@ -26,8 +27,10 @@ export type SnapshotResult =
 
 /** What's stored in `links.metadata.archives`. */
 export interface ArchiveCheck {
-  /** When the services were last asked. */
-  checkedAt: string;
+  /** The article URL asked about. */
+  url: string;
+  /** When the services were last asked, or null before the first time. */
+  checkedAt: string | null;
   /** How many times they've been asked for this article. */
   checks: number;
   /** When to ask again, or null when there's nothing left to find out. */
@@ -59,6 +62,7 @@ export function waybackCdxRequestUrl(url: string): string {
     fl: 'timestamp,original',
     filter: 'statuscode:200',
     limit: '-1',
+    fastLatest: 'true',
   });
   return `https://web.archive.org/cdx/search/cdx?${params}`;
 }
@@ -144,7 +148,21 @@ export async function checkArchives(url: string, options: CheckArchivesOptions =
     ),
   ]);
 
-  return mergeArchiveCheck(options.previous ?? null, { wayback, archiveToday }, now);
+  // A check of another URL (the link's canonical URL changed) doesn't carry over.
+  const previous = options.previous?.url === url ? options.previous : null;
+  return mergeArchiveCheck(previous, { url, wayback, archiveToday }, now);
+}
+
+/** A check that hasn't happened yet: due now. */
+export function pendingArchiveCheck(url: string, now = new Date()): ArchiveCheck {
+  return {
+    url,
+    checkedAt: null,
+    checks: 0,
+    recheckAfter: now.toISOString(),
+    wayback: { state: 'unknown' },
+    archiveToday: { state: 'unknown' },
+  };
 }
 
 /**
@@ -153,7 +171,7 @@ export async function checkArchives(url: string, options: CheckArchivesOptions =
  */
 export function mergeArchiveCheck(
   previous: ArchiveCheck | null,
-  next: { wayback: SnapshotResult; archiveToday: SnapshotResult },
+  next: { url: string; wayback: SnapshotResult; archiveToday: SnapshotResult },
   now: Date
 ): ArchiveCheck {
   const keep = (before: SnapshotResult | undefined, after: SnapshotResult) =>
@@ -164,6 +182,7 @@ export function mergeArchiveCheck(
   const bothFound = wayback.state === 'found' && archiveToday.state === 'found';
   const waitDays = RECHECK_DAYS[checks - 1];
   return {
+    url: next.url,
     checkedAt: now.toISOString(),
     checks,
     recheckAfter: bothFound || waitDays === undefined ? null : new Date(now.getTime() + waitDays * 86_400_000).toISOString(),
@@ -176,9 +195,11 @@ export function mergeArchiveCheck(
 export function archiveCheckFromMetadata(metadata: unknown): ArchiveCheck | null {
   if (!isRecord(metadata) || !isRecord(metadata.archives)) return null;
   const a = metadata.archives;
-  if (typeof a.checkedAt !== 'string' || typeof a.checks !== 'number') return null;
+  if (typeof a.url !== 'string' || typeof a.checks !== 'number') return null;
+  if (a.checkedAt !== null && typeof a.checkedAt !== 'string') return null;
   if (a.recheckAfter !== null && typeof a.recheckAfter !== 'string') return null;
   return {
+    url: a.url,
     checkedAt: a.checkedAt,
     checks: a.checks,
     recheckAfter: a.recheckAfter,
