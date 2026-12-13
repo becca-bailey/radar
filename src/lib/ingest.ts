@@ -6,6 +6,7 @@ import { canonicalUrlFor, normalizeUrl, unwrapAmpCacheUrl } from './canonicalize
 import { embedAndCategorize } from './categorize';
 import { shortTitleWithLlm } from './embeddings';
 import { BlockedUrlError, fetchPage, type FetchedPage } from './fetchPage';
+import { withoutGiftParams } from './giftLinks';
 import { decodeHtmlEntities } from './htmlEntities';
 import { extractOpenGraph } from './openGraph';
 import { sourceForUrl } from './sources';
@@ -143,7 +144,7 @@ async function processOneLink(
       .update({
         source: sourceForUrl(link.canonical_url),
         title: link.title || titleFromUrl(link.canonical_url),
-        metadata: { fetchBlocked: 'challenge', fetchedFrom: page.finalUrl },
+        metadata: { fetchBlocked: 'challenge', fetchedFrom: withoutGiftParams(page.finalUrl) },
         status: 'failed',
       })
       .eq('id', link.id);
@@ -242,7 +243,9 @@ async function processOneLink(
         siteName: article?.siteName ?? og.siteName,
         excerpt: article?.excerpt ?? null,
         contentType: page.contentType,
-        fetchedFrom: page.finalUrl,
+        // A shortlink can redirect to a gift link; its token stays out of
+        // the shared Link row.
+        fetchedFrom: withoutGiftParams(page.finalUrl),
         image: og.image ?? oembed?.thumbnailUrl ?? null,
         ogType: og.type,
         price: og.price,

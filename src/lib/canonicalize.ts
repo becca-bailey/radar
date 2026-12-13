@@ -7,9 +7,10 @@
  * ingest code and feeds results back through these functions.
  *
  * Pipeline: unwrap AMP cache URLs → (after fetch) honor <link rel="canonical">
- * → strip tracking params → normalize host/port/slash.
+ * → strip tracking and gift-link params → normalize host/port/slash.
  */
 
+import { isGiftParam } from './giftLinks';
 import { decodeHtmlEntities } from './htmlEntities';
 
 /** Query params that are tracking noise on any site. */
@@ -68,6 +69,8 @@ function shouldStripParam(name: string, host: string): boolean {
   for (const [suffix, params] of STRIP_BY_HOST) {
     if (hostMatches(host, suffix) && params.includes(name)) return true;
   }
+  // A publisher gift link files under the article's plain URL (RAD-90).
+  if (isGiftParam(name, host)) return true;
   return false;
 }
 
